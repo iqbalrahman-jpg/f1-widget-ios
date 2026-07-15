@@ -45,36 +45,6 @@ nonisolated struct SeasonProgressPayload: Decodable, Sendable {
     let completionPercentage: Double
 }
 
-nonisolated struct NextRaceEnvelope: Decodable, Sendable {
-    let data: NextRacePayload
-    let meta: ResponseMetadata
-}
-
-nonisolated struct NextRacePayload: Decodable, Sendable {
-    let raceState: RaceStatePayload
-}
-
-nonisolated struct RaceStatePayload: Decodable, Sendable {
-    let kind: String
-    let nextRace: RacePayload?
-    let race: RacePayload?
-
-    var displayedRace: RacePayload? {
-        nextRace ?? race
-    }
-}
-
-nonisolated struct RacePayload: Decodable, Sendable {
-    let season: String
-    let round: String
-    let raceName: String
-    let circuitName: String
-    let locality: String
-    let country: String
-    let scheduledDate: String
-    let startDate: String?
-}
-
 nonisolated struct ResponseMetadata: Decodable, Sendable {
     let generatedAt: String
     let stale: Bool

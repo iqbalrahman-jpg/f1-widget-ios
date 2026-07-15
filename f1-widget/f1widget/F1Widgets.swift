@@ -1,27 +1,6 @@
 import SwiftUI
 import WidgetKit
 
-struct PlaceholderEntry: TimelineEntry {
-    let date: Date
-}
-
-struct PlaceholderTimelineProvider: TimelineProvider {
-    func placeholder(in context: Context) -> PlaceholderEntry {
-        PlaceholderEntry(date: .now)
-    }
-
-    func getSnapshot(in context: Context, completion: @escaping (PlaceholderEntry) -> Void) {
-        completion(PlaceholderEntry(date: .now))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<PlaceholderEntry>) -> Void) {
-        let entry = PlaceholderEntry(date: .now)
-        let nextRefresh = Calendar.current.date(byAdding: .hour, value: 6, to: entry.date)
-            ?? entry.date.addingTimeInterval(6 * 60 * 60)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
-    }
-}
-
 struct DriverResultEntry: TimelineEntry {
     let date: Date
     let result: DriverResultData?
@@ -123,24 +102,207 @@ struct DriverResultWidgetView: View {
     }
 }
 
+struct NextRaceEntry: TimelineEntry {
+    let date: Date
+    let snapshot: NextRaceSnapshot?
+}
+
+struct NextRaceTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> NextRaceEntry {
+        NextRaceEntry(date: .now, snapshot: .preview)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (NextRaceEntry) -> Void) {
+        if context.isPreview {
+            completion(NextRaceEntry(date: .now, snapshot: .preview))
+            return
+        }
+
+        Task {
+            let snapshot = await NextRaceRepository.live.load()
+            completion(NextRaceEntry(date: .now, snapshot: snapshot))
+        }
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<NextRaceEntry>) -> Void) {
+        Task {
+            let now = Date.now
+            let snapshot = await NextRaceRepository.live.load()
+            let entries = entryDates(for: snapshot, from: now).map {
+                NextRaceEntry(date: $0, snapshot: snapshot)
+            }
+            completion(Timeline(entries: entries, policy: .after(refreshDate(for: snapshot, from: now))))
+        }
+    }
+
+    private func entryDates(for snapshot: NextRaceSnapshot?, from now: Date) -> [Date] {
+        guard snapshot?.phase == .upcoming,
+              let startDate = snapshot?.race?.startDate,
+              startDate > now else {
+            return [now]
+        }
+
+        let remaining = startDate.timeIntervalSince(now)
+        let interval: TimeInterval?
+        if remaining <= 60 * 60 {
+            interval = 15 * 60
+        } else if remaining <= 24 * 60 * 60 {
+            interval = 60 * 60
+        } else {
+            interval = nil
+        }
+
+        guard let interval else { return [now] }
+        let horizon = min(startDate, now.addingTimeInterval(6 * 60 * 60))
+        var dates = [now]
+        var nextDate = now.addingTimeInterval(interval)
+        while nextDate < horizon {
+            dates.append(nextDate)
+            nextDate = nextDate.addingTimeInterval(interval)
+        }
+        if startDate <= now.addingTimeInterval(6 * 60 * 60) {
+            dates.append(startDate)
+        }
+        return dates
+    }
+
+    private func refreshDate(for snapshot: NextRaceSnapshot?, from now: Date) -> Date {
+        let sixHoursLater = now.addingTimeInterval(6 * 60 * 60)
+        guard let snapshot else { return now.addingTimeInterval(60 * 60) }
+
+        switch snapshot.phase {
+        case .upcoming:
+            guard let startDate = snapshot.race?.startDate, startDate > now else {
+                return now.addingTimeInterval(60 * 60)
+            }
+            return min(sixHoursLater, startDate.addingTimeInterval(60))
+        case .inProgress, .awaitingResults:
+            return now.addingTimeInterval(60 * 60)
+        case .seasonCompleted:
+            return now.addingTimeInterval(12 * 60 * 60)
+        }
+    }
+}
+
 struct NextRaceWidgetView: View {
-    let entry: PlaceholderEntry
+    let entry: NextRaceEntry
 
     var body: some View {
-        ZStack {
-            AccessoryWidgetBackground()
+        if let snapshot = entry.snapshot {
+            content(for: snapshot)
+        } else {
+            statusContent(eyebrow: "F1", value: "—", label: "UNAVAILABLE")
+                .accessibilityLabel("Next race data unavailable")
+        }
+    }
 
-            VStack(spacing: 2) {
-                Image(systemName: "flag.checkered")
-                    .font(.caption)
-                Text("—")
-                    .font(.title3.weight(.bold))
-                Text("NEXT")
-                    .font(.system(size: 8, weight: .semibold))
+    @ViewBuilder
+    private func content(for snapshot: NextRaceSnapshot) -> some View {
+        switch snapshot.phase {
+        case .upcoming:
+            if let race = snapshot.race {
+                VStack(alignment: .leading, spacing: -1) {
+                    Text(race.country)
+                        .font(.system(size: 12, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+
+                    Text("\(race.locality) - \(race.localDateText())")
+                        .font(.system(size: 8, weight: .regular).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+
+                    HStack(alignment: .center, spacing: -1) {
+                        circuitArtwork(for: race)
+
+                        Spacer()
+
+                        Text(race.compactCountdownText(at: entry.date))
+                            .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .padding(.top, 5)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(accessibilityLabel(for: race, snapshot: snapshot))
+            } else {
+                statusContent(eyebrow: "F1", value: "—", label: "UNAVAILABLE")
+                    .accessibilityLabel("Next race data unavailable")
             }
+        case .inProgress:
+            statusContent(
+                eyebrow: snapshot.race?.compactName ?? "F1",
+                value: "LIVE",
+                label: "IN PROGRESS"
+            )
+            .accessibilityLabel(statusAccessibilityLabel("Race in progress", snapshot: snapshot))
+        case .awaitingResults:
+            statusContent(
+                eyebrow: snapshot.race?.compactName ?? "F1",
+                value: "RESULTS",
+                label: "PENDING"
+            )
+            .accessibilityLabel(statusAccessibilityLabel("Race finished, results pending", snapshot: snapshot))
+        case .seasonCompleted:
+            statusContent(eyebrow: "F1", value: "SEASON", label: "COMPLETED")
+                .accessibilityLabel(statusAccessibilityLabel("Season completed", snapshot: snapshot))
+        }
+    }
+
+    @ViewBuilder
+    private func circuitArtwork(for race: NextRace) -> some View {
+        if let assetName = CircuitArtwork.assetName(for: race.circuitId) {
+            Image(assetName)
+                .resizable()
+                .renderingMode(.template)
+                .scaledToFit()
+                .foregroundStyle(.primary)
+                .frame(width: 30, height: 20, alignment: .leading)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "flag.checkered")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 20, alignment: .leading)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func statusContent(eyebrow: String, value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: -1) {
+            Text(eyebrow)
+                .font(.system(size: 8, weight: .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+            Text(value)
+                .font(.system(size: 8, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(label)
+                    .font(.system(size: 10, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 4)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Next race schedule unavailable.")
+    }
+
+    private func accessibilityLabel(for race: NextRace, snapshot: NextRaceSnapshot) -> String {
+        let start = race.fullLocalStartText().map { "Starts \($0)." }
+            ?? "Start time unavailable."
+        return "\(race.raceName), \(race.circuitName), \(race.locality), \(race.country). "
+            + "\(start) \(race.countdownText(at: entry.date))."
+            + (snapshot.isStale ? " Showing cached data." : "")
+    }
+
+    private func statusAccessibilityLabel(
+        _ status: String,
+        snapshot: NextRaceSnapshot
+    ) -> String {
+        let raceName = snapshot.race.map { " for \($0.raceName)" } ?? ""
+        return status + raceName + (snapshot.isStale ? ". Showing cached data." : ".")
     }
 }
 
@@ -257,7 +419,7 @@ struct NextRaceWidget: Widget {
     private let kind = "next-race-widget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: PlaceholderTimelineProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: NextRaceTimelineProvider()) { entry in
             NextRaceWidgetView(entry: entry)
                 .containerBackground(.clear, for: .widget)
         }
@@ -290,7 +452,7 @@ struct SeasonOverviewWidget: Widget {
 #Preview("Next Race", as: .accessoryCircular) {
     NextRaceWidget()
 } timeline: {
-    PlaceholderEntry(date: .now)
+    NextRaceEntry(date: .now, snapshot: .preview)
 }
 
 #Preview("Combined", as: .accessoryRectangular) {
@@ -329,4 +491,26 @@ private extension DriverResultData {
         updatedAt: .now,
         isStale: false
     )
+}
+
+private extension NextRaceSnapshot {
+    static var preview: NextRaceSnapshot {
+        let startDate = Date.now.addingTimeInterval(4 * 24 * 60 * 60)
+        return NextRaceSnapshot(
+            phase: .upcoming,
+            race: NextRace(
+                season: "2026",
+                round: "10",
+                raceName: "Belgian Grand Prix",
+                circuitId: "spa",
+                circuitName: "Circuit de Spa-Francorchamps",
+                locality: "Spa",
+                country: "Belgium",
+                scheduledDate: startDate,
+                startDate: startDate
+            ),
+            updatedAt: .now,
+            isStale: false
+        )
+    }
 }
