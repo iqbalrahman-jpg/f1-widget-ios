@@ -43,6 +43,7 @@ nonisolated struct SeasonProgressPayload: Decodable, Sendable {
     let completedRaces: Int
     let remainingRaces: Int
     let completionPercentage: Double
+    let recentRaceCountry: String?
 }
 
 nonisolated struct ResponseMetadata: Decodable, Sendable {
@@ -91,20 +92,18 @@ nonisolated struct SeasonOverviewAPIClient: Sendable {
     }
 
     func fetch() async throws -> SeasonOverview {
-        async let progress: SeasonProgressEnvelope = request(path: "/v1/races/season-progress")
-        async let nextRace: NextRaceEnvelope = request(path: "/v1/races/next")
-
-        let (progressResponse, raceResponse) = try await (progress, nextRace)
-        let country = raceResponse.data.raceState.displayedRace?.country
+        let progressResponse: SeasonProgressEnvelope = try await request(
+            path: "/v1/races/season-progress"
+        )
 
         return SeasonOverview(
             season: progressResponse.data.season,
             totalRaces: progressResponse.data.totalRaces,
             completedRaces: progressResponse.data.completedRaces,
             completionPercentage: progressResponse.data.completionPercentage,
-            featuredCountry: country,
+            featuredCountry: progressResponse.data.recentRaceCountry,
             updatedAt: .now,
-            isStale: progressResponse.meta.stale || raceResponse.meta.stale
+            isStale: progressResponse.meta.stale
         )
     }
 
